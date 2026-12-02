@@ -8,6 +8,7 @@ and maintain connections.
 
 from __future__ import annotations
 
+import contextlib
 import os.path
 import socket  # noqa: F401
 import typing
@@ -47,8 +48,10 @@ from .exceptions import (
     ReadTimeout,
     RetryError,
     SSLError,
+    UnrewindableBodyError,
 )
 from .models import Response
+from .replay import ReplayableBody
 from .structures import CaseInsensitiveDict
 from .utils import (
     DEFAULT_CA_BUNDLE_PATH,
@@ -173,6 +176,13 @@ class HTTPAdapter(BaseAdapter):
         which we retry a request, import urllib3's ``Retry`` class and pass
         that instead.
     :param pool_block: Whether the connection pool should block for connections.
+    :param body_spool_threshold: Maximum number of request-body bytes kept in
+        memory before a replayable streaming body spills to a temporary file.
+        Defaults to ``requests.replay.SPOOL_THRESHOLD``.
+    :param body_max_replay_size: Maximum number of bytes a streaming body may
+        retain for replay on redirect/retry. Bodies larger than this are sent
+        once but replay is refused with ``UnrewindableBodyError``. ``None``
+        (the default) allows unlimited disk spooling.
 
     Usage::
 
@@ -188,6 +198,8 @@ class HTTPAdapter(BaseAdapter):
         "_pool_connections",
         "_pool_maxsize",
         "_pool_block",
+        "body_spool_threshold",
+        "body_max_replay_size",
     ]
 
     max_retries: Retry
@@ -196,6 +208,8 @@ class HTTPAdapter(BaseAdapter):
     _pool_connections: int
     _pool_maxsize: int
     _pool_block: bool
+    body_spool_threshold: int | None
+    body_max_replay_size: int | None
     poolmanager: _PoolManager
 
     def __init__(
@@ -204,6 +218,8 @@ class HTTPAdapter(BaseAdapter):
         pool_maxsize: int = DEFAULT_POOLSIZE,
         max_retries: int | Retry = DEFAULT_RETRIES,
         pool_block: bool = DEFAULT_POOLBLOCK,
+        body_spool_threshold: int | None = None,
+        body_max_replay_size: int | None = None,
     ) -> None:
         if max_retries == DEFAULT_RETRIES:
             self.max_retries = Retry(0, read=False)
@@ -217,6 +233,10 @@ class HTTPAdapter(BaseAdapter):
         self._pool_connections = pool_connections
         self._pool_maxsize = pool_maxsize
         self._pool_block = pool_block
+        # Spooling controls for replayable streaming request bodies. ``None``
+        # falls back to the defaults in :mod:`requests.replay`.
+        self.body_spool_threshold = body_spool_threshold
+        self.body_max_replay_size = body_max_replay_size
 
         self.init_poolmanager(pool_connections, pool_maxsize, block=pool_block)
 
@@ -692,20 +712,41 @@ class HTTPAdapter(BaseAdapter):
         else:
             resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)
 
-        try:
-            resp = conn.urlopen(
-                method=request.method,
-                url=url,
-                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]
-                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072
-                redirect=False,
-                assert_same_host=False,
-                preload_content=False,
-                decode_content=False,
-                retries=self.max_retries,
-                timeout=resolved_timeout,
-                chunked=chunked,
+        replay_body = request.body if isinstance(request.body, ReplayableBody) else None
+        if replay_body is not None:
+            replay_body.configure(
+                spool_threshold=self.body_spool_threshold,
+                max_replay_size=self.body_max_replay_size,
             )
+
+        try:
+            # The attempt context starts a replay when a complete recording
+            # exists (redirect hop or reused request) and invalidates the
+            # current generation if a send is interrupted mid-body.
+            attempt = (
+                replay_body.send_attempt()
+                if replay_body is not None
+                else contextlib.nullcontext()
+            )
+            with attempt:
+                resp = conn.urlopen(
+                    method=request.method,
+                    url=url,
+                    body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]
+                    headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072
+                    redirect=False,
+                    assert_same_host=False,
+                    preload_content=False,
+                    decode_content=False,
+                    retries=self.max_retries,
+                    timeout=resolved_timeout,
+                    chunked=chunked,
+                )
+
+        except UnrewindableBodyError:
+            # Explicit refusal to replay an unsafe body must not be wrapped
+            # as a generic connection error.
+            raise
 
         except (ProtocolError, OSError) as err:
             raise ConnectionError(err, request=request)

@@ -174,3 +174,86 @@ class TLSServer(Server):
         sock.bind((self.host, self.port))
         sock.listen()
         return sock
+
+
+def _read_http_headers(sock, initial=b""):
+    """Read an HTTP request head; return (request_line, headers, remainder)."""
+    data = initial
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    head, _, remainder = data.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    request_line = lines[0].decode("ascii")
+    headers = {}
+    for line in lines[1:]:
+        if b":" in line:
+            name, value = line.split(b":", 1)
+            headers[name.decode("ascii").strip().lower()] = value.decode(
+                "ascii"
+            ).strip()
+    return request_line, headers, remainder
+
+
+def _read_chunked_body(sock, initial):
+    """Decode a chunked request body and return the total decoded length."""
+    data = initial
+    total = 0
+    while True:
+        while b"\r\n" not in data:
+            data += sock.recv(65536)
+        size_line, _, data = data.partition(b"\r\n")
+        chunk_size = int(size_line.split(b";", 1)[0], 16)
+        if chunk_size == 0:
+            return total
+        while len(data) < chunk_size + 2:
+            data += sock.recv(65536)
+        total += chunk_size
+        data = data[chunk_size + 2 :]
+
+
+class RedirectRecordingServer(Server):
+    """Raw socket server with a 307 ``/redirect`` -> ``/target`` chain.
+
+    Each handled request records ``(path, decoded_body_length)`` in
+    :attr:`records`; the handler return value (the body length) is also
+    collected in :attr:`handler_results` by :class:`Server`. Both hops use
+    ``Connection: close`` so the client opens a fresh connection per hop.
+    """
+
+    def __init__(self, host="localhost", port=0, requests_to_handle=2):
+        super().__init__(
+            handler=self._handle_request,
+            host=host,
+            port=port,
+            requests_to_handle=requests_to_handle,
+        )
+        self.records = []
+
+    def _handle_request(self, sock):
+        request_line, headers, remainder = _read_http_headers(sock)
+        path = request_line.split(" ", 2)[1]
+        if "chunked" in headers.get("transfer-encoding", ""):
+            body_size = _read_chunked_body(sock, remainder)
+        else:
+            body_size = int(headers.get("content-length", 0))
+        self.records.append((path, body_size))
+
+        if path == "/redirect":
+            response = (
+                b"HTTP/1.1 307 Temporary Redirect\r\n"
+                b"Location: /target\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+        else:
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 2\r\n"
+                b"Connection: close\r\n\r\nok"
+            )
+        sock.sendall(response)
+        return body_size

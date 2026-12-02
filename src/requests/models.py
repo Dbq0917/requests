@@ -67,6 +67,7 @@ from .exceptions import (
 from .exceptions import JSONDecodeError as RequestsJSONDecodeError
 from .exceptions import SSLError as RequestsSSLError
 from .hooks import default_hooks
+from .replay import ReplayableBody
 from .status_codes import codes
 from .structures import CaseInsensitiveDict
 from .utils import (
@@ -608,7 +609,17 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
 
             body = data
 
-            if getattr(body, "tell", None) is not None:
+            if getattr(body, "tell", None) is None:
+                # Generators, iterators and one-shot read streams cannot
+                # rewind themselves: once sent they are empty, so a 307/308
+                # redirect or a retry would go out with 0 bytes. Wrap the
+                # source in a spooling body that records every chunk (in
+                # memory first, then a temp file) and can replay it from
+                # the start. The wrapper is seekable and starts at 0, so
+                # recording that position opts it into the rewind path.
+                body = ReplayableBody(body)
+                self._body_position = 0
+            else:
                 # Record the current file position before reading.
                 # This will allow us to rewind a file in the event
                 # of a redirect.
@@ -809,6 +820,11 @@ class Response:
         #: is a response.
         self.request = None  # type: ignore[assignment]
 
+        #: Callbacks invoked once when the response is closed. Used to release
+        #: resources owned by the request (e.g. a replay spool temp file)
+        #: after the response has been fully consumed.
+        self._close_callbacks: list[Callable[[], None]] = []
+
     def __enter__(self) -> Self:
         return self
 
@@ -830,6 +846,7 @@ class Response:
         # pickled objects do not have .raw
         setattr(self, "_content_consumed", True)
         setattr(self, "raw", None)
+        setattr(self, "_close_callbacks", [])
 
     def __repr__(self) -> str:
         return f"<Response [{self.status_code}]>"
@@ -1182,3 +1199,6 @@ class Response:
         release_conn = getattr(self.raw, "release_conn", None)
         if release_conn is not None:
             release_conn()
+
+        for callback in getattr(self, "_close_callbacks", None) or ():
+            callback()

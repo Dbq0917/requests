@@ -4,7 +4,13 @@ Release History
 dev
 ---
 
-- \[Short description of non-trivial change.\]
+- Streaming request bodies (generators and other one-shot iterators) are now
+  spooled while they are sent -- in memory up to `SPOOL_THRESHOLD` and then
+  to a temporary file -- so that `307`/`308` redirects and retries can replay
+  the full body from the start instead of sending 0 bytes from an exhausted
+  iterator. Bodies over the optional `body_max_replay_size` adapter limit are
+  sent once but replay is refused with `UnrewindableBodyError`; the spool is
+  released after the response chain completes.
 
 
 2.34.2 (2026-05-14)

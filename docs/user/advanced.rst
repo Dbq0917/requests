@@ -386,6 +386,34 @@ parameter of ``None``. If you want to set a maximum size of the chunk,
 you can set a ``chunk_size`` parameter to any integer.
 
 
+Replaying Streaming Bodies on Redirects
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Generators and other one-shot iterators can only be consumed once. When such a
+request receives a ``307`` or ``308`` redirect (both status codes preserve
+the request method and body) or the send has to be retried, Requests records
+the body while it is being sent and replays the recording from the beginning.
+Bodies up to ``requests.replay.SPOOL_THRESHOLD`` (1 MiB by default) are kept in
+memory; larger bodies roll over to a temporary file, which is removed after
+the response chain has been fully received. Seekable file-like bodies keep
+using their recorded file position as before.
+
+The memory-to-disk threshold and an optional hard replay cap can be configured
+on :class:`~requests.adapters.HTTPAdapter` with ``body_spool_threshold`` and
+``body_max_replay_size``. A body larger than the replay cap is still sent on
+the first attempt, but a later redirect or retry raises
+:class:`~requests.exceptions.UnrewindableBodyError` instead of silently
+resending an empty or truncated body::
+
+    adapter = requests.adapters.HTTPAdapter(
+        body_spool_threshold=1024 * 1024,
+        body_max_replay_size=5 * 1024 * 1024 * 1024,
+    )
+    session = requests.Session()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+
 .. _multipart:
 
 POST Multiple Multipart-Encoded Files

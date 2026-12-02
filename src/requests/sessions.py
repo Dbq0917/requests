@@ -43,6 +43,7 @@ from .models import (  # noqa: F401
     Request,
     Response,
 )
+from .replay import close_request_body, replay_request_body
 from .status_codes import codes
 from .structures import CaseInsensitiveDict
 from .utils import (  # noqa: F401
@@ -281,7 +282,10 @@ class SessionRedirectMixin:
 
             # Attempt to rewind consumed file-like object.
             if rewindable:
-                rewind_body(prepared_request)
+                # Spooled streaming bodies replay their recorded bytes here
+                # (validating generation and size cap); plain file bodies
+                # fall back to seeking their recorded position.
+                replay_request_body(prepared_request)
 
             # Override the original request.
             req = prepared_request
@@ -825,6 +829,22 @@ class Session(SessionRedirectMixin):
 
         if not stream:
             r.content
+
+        # The replay spool owns a temporary file for large streaming bodies.
+        # This cleanup only runs for the outermost send that follows the
+        # redirect chain: every per-hop send from resolve_redirects passes
+        # allow_redirects=False and therefore skips it, so the shared spool
+        # survives all hops and is not closed when an intermediate redirect
+        # response is released.
+        if allow_redirects:
+            if not stream:
+                # The chain is drained and the final response body has been
+                # buffered: release the spool (and its temp file) now.
+                close_request_body(request)
+            else:
+                # Streamed responses keep the response lifecycle with the
+                # caller; release the spool when the final response closes.
+                r._close_callbacks.append(lambda: close_request_body(request))
 
         return r
 

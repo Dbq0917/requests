@@ -51,12 +51,17 @@ from requests.exceptions import (
 from requests.exceptions import SSLError as RequestsSSLError
 from requests.hooks import default_hooks
 from requests.models import PreparedRequest, urlencode
+from requests.replay import ReplayableBody
 from requests.sessions import SessionRedirectMixin
 from requests.structures import CaseInsensitiveDict
 
 from . import SNIMissingWarning
 from .compat import StringIO
-from .testserver.server import TLSServer, consume_socket_content
+from .testserver.server import (
+    RedirectRecordingServer,
+    TLSServer,
+    consume_socket_content,
+)
 from .utils import override_environ
 
 # Requests to this URL should always fail with a connection timeout (nothing
@@ -247,6 +252,100 @@ class TestRequests:
         assert r.history[0].status_code == 307
         assert r.history[0].is_redirect
         assert r.json()["data"] == byte_str.decode("utf-8")
+
+    @pytest.mark.parametrize(
+        ("payload_size", "spool_threshold", "expect_disk"),
+        (
+            (128, 64 * 1024, False),
+            (2 * 1024 * 1024, 64 * 1024, True),
+        ),
+        ids=("small-body-in-memory", "large-body-spooled-to-disk"),
+    )
+    def test_HTTP_307_REDIRECT_REPLAYS_STREAMING_BODY(
+        self, monkeypatch, payload_size, spool_threshold, expect_disk
+    ):
+        """A one-shot generator body is replayed in full across a 307.
+
+        Regression test for large-attachment direct uploads behind a 307
+        gateway: the first hop consumes the generator while the gateway
+        answers the redirect, so the redirected hop used to iterate the
+        exhausted generator and send 0 bytes. The replay spool records the
+        body while it is sent -- in memory for small payloads and in a
+        temporary file once the threshold is crossed -- and rewinds for the
+        redirect. Both hops must receive every payload byte.
+        """
+        import requests.replay as replay_module
+
+        monkeypatch.setattr(replay_module, "SPOOL_THRESHOLD", spool_threshold)
+
+        server = RedirectRecordingServer()
+        payload = bytes((index * 37 + 11) % 256 for index in range(payload_size))
+
+        def streaming_body():
+            for start in range(0, len(payload), 32 * 1024):
+                yield payload[start : start + 32 * 1024]
+
+        with server as (host, port):
+            with requests.Session() as session:
+                response = session.post(
+                    f"http://{host}:{port}/redirect",
+                    data=streaming_body(),
+                    timeout=30,
+                )
+
+        # The server thread has joined after handling both connections.
+
+        assert response.status_code == 200
+        assert response.content == b"ok"
+        assert len(response.history) == 1
+        assert response.history[0].status_code == 307
+        assert response.history[0].is_redirect
+
+        # The first hop received the full stream; the redirected hop used
+        # to receive 0 bytes from the exhausted generator.
+        assert [size for _, size in server.records] == [payload_size, payload_size]
+        assert server.handler_results == [payload_size, payload_size]
+
+        replay_body = response.history[0].request.body
+        assert isinstance(replay_body, ReplayableBody)
+        assert replay_body.recorded_size == payload_size
+        assert replay_body.spooled_to_disk is expect_disk
+        # The spool and any temporary file are released after the response
+        # has been fully received.
+        assert replay_body._state == "closed"
+
+    def test_HTTP_307_REDIRECT_REFUSES_BODY_OVER_REPLAY_LIMIT(self):
+        """An over-limit streaming body fails loudly instead of resending empty."""
+        server = RedirectRecordingServer(requests_to_handle=1)
+        payload_size = 100 * 1024
+        payload = b"z" * payload_size
+
+        def streaming_body():
+            for start in range(0, len(payload), 32 * 1024):
+                yield payload[start : start + 32 * 1024]
+
+        session = requests.Session()
+        session.mount(
+            "http://",
+            HTTPAdapter(
+                body_spool_threshold=4 * 1024,
+                body_max_replay_size=1024,
+            ),
+        )
+        try:
+            with server as (host, port):
+                with pytest.raises(UnrewindableBodyError, match="exceeds"):
+                    session.post(
+                        f"http://{host}:{port}/redirect",
+                        data=streaming_body(),
+                        timeout=30,
+                    )
+        finally:
+            session.close()
+
+        # Only the first hop was ever sent; the replay refusal prevented
+        # the redirected request from going out with an empty body.
+        assert [path for path, _ in server.records] == ["/redirect"]
 
     def test_HTTP_302_TOO_MANY_REDIRECTS(self, httpbin):
         try:
